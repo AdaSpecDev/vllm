@@ -72,7 +72,11 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.controller import BatchMetadata, Controller
+from vllm.v1.spec_decode.dynamic.controller import (
+    AcceptanceHistory,
+    BatchMetadata,
+    Controller,
+)
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -291,12 +295,14 @@ class Scheduler(SchedulerInterface):
         self.use_eagle_block_drop = False
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.draft_length_controller: Controller | None = None
+        self.draft_acceptance_history: AcceptanceHistory | None = None
         if self.draft_length_controller_cls is not None:
             if self.num_spec_tokens <= 0:
                 raise ValueError("A draft length controller needs speculative decoding.")
             if self.parallel_config.data_parallel_size > 1:
                 raise ValueError("Draft length controllers require data_parallel_size=1.")
             self.draft_length_controller = self.draft_length_controller_cls()
+            self.draft_acceptance_history = AcceptanceHistory(self.num_spec_tokens)
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
@@ -1499,12 +1505,16 @@ class Scheduler(SchedulerInterface):
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if num_scheduled_tokens:
             if self.draft_length_controller is not None:
+                assert self.draft_acceptance_history is not None
+                drafted, accepted = self.draft_acceptance_history.snapshot()
                 batch = BatchMetadata(
                     context_lengths=tuple(
                         self.requests[req_id].num_tokens
                         for req_id in num_scheduled_tokens
                     ),
                     max_k=self.num_spec_tokens,
+                    drafted_by_position=drafted,
+                    accepted_by_position=accepted,
                 )
                 num_spec_tokens_to_schedule = self.draft_length_controller.forward(batch)
                 if (
@@ -2084,6 +2094,8 @@ class Scheduler(SchedulerInterface):
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         spec_decoding_stats: SpecDecodingStats | None = None
+        draft_history = self.draft_acceptance_history
+        draft_outcomes: list[tuple[int, int]] = []
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -2157,6 +2169,13 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if draft_history is not None:
+                        invalid = scheduler_output.num_invalid_spec_tokens or {}
+                        valid_drafts = num_draft_tokens - invalid.get(req_id, 0)
+                        if valid_drafts > 0:
+                            draft_outcomes.append(
+                                (valid_drafts, min(num_accepted, valid_drafts))
+                            )
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
@@ -2320,6 +2339,9 @@ class Scheduler(SchedulerInterface):
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
+
+        if draft_history is not None and num_scheduled_tokens:
+            draft_history.record_step(draft_outcomes)
 
         # Remove the stopped requests from the running and waiting queues.
         if stopped_running_reqs:

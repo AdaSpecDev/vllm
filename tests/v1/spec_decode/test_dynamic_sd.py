@@ -8,7 +8,7 @@ import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.spec_decode.dynamic.controller import BatchMetadata
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.structured_output import StructuredOutputManager
@@ -230,6 +230,40 @@ def test_scheduler_passes_controller_k_after_each_batch():
                 sampled_token_ids=[[1000]],
             ),
         )
+
+
+def test_controller_observes_only_completed_draft_verification():
+    observations: list[BatchMetadata] = []
+
+    class InspectingController:
+        def forward(self, batch: BatchMetadata) -> int:
+            observations.append(batch)
+            return 3
+
+    class ControllerScheduler(Scheduler):
+        draft_length_controller_cls = InspectingController
+
+    scheduler = create_scheduler(
+        num_speculative_tokens=3, scheduler_cls=ControllerScheduler
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=10)
+    req_id = request.request_id
+    scheduler.add_request(request)
+    scheduler.update_from_output(
+        scheduler.schedule(), ModelRunnerOutput([req_id], {req_id: 0}, [[1000]])
+    )
+    scheduler.update_draft_token_ids(DraftTokenIds([req_id], [[1010, 1020, 1030]]))
+
+    verify = scheduler.schedule()
+    assert verify.scheduled_spec_decode_tokens[req_id] == [1010, 1020, 1030]
+    assert observations[-1].drafted_by_position == (0, 0, 0)
+    scheduler.update_from_output(
+        verify, ModelRunnerOutput([req_id], {req_id: 0}, [[1010, 1020, 1040]])
+    )
+
+    scheduler.schedule()
+    assert observations[-1].drafted_by_position == (1, 1, 1)
+    assert observations[-1].accepted_by_position == (1, 1, 0)
 
 
 def test_dynamic_sd_is_disabled_with_data_parallel(caplog_vllm):
