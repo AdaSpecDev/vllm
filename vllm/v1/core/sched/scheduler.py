@@ -72,6 +72,7 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.spec_decode.dynamic.controller import BatchMetadata, Controller
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -82,6 +83,9 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    # Custom scheduler classes can supply a zero-argument policy constructor.
+    draft_length_controller_cls: type[Controller] | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -286,6 +290,13 @@ class Scheduler(SchedulerInterface):
         self.use_eagle = False
         self.use_eagle_block_drop = False
         self.num_spec_tokens = vllm_config.num_speculative_tokens
+        self.draft_length_controller: Controller | None = None
+        if self.draft_length_controller_cls is not None:
+            if self.num_spec_tokens <= 0:
+                raise ValueError("A draft length controller needs speculative decoding.")
+            if self.parallel_config.data_parallel_size > 1:
+                raise ValueError("Draft length controllers require data_parallel_size=1.")
+            self.draft_length_controller = self.draft_length_controller_cls()
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
@@ -1122,7 +1133,9 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        self.num_spec_tokens > 0
+                        and self.dynamic_sd_lookup is None
+                        and self.draft_length_controller is None
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1484,10 +1497,28 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
+        if num_scheduled_tokens:
+            if self.draft_length_controller is not None:
+                batch = BatchMetadata(
+                    context_lengths=tuple(
+                        self.requests[req_id].num_tokens
+                        for req_id in num_scheduled_tokens
+                    ),
+                    max_k=self.num_spec_tokens,
+                )
+                num_spec_tokens_to_schedule = self.draft_length_controller.forward(batch)
+                if (
+                    type(num_spec_tokens_to_schedule) is not int
+                    or not 0 <= num_spec_tokens_to_schedule <= batch.max_k
+                ):
+                    raise ValueError(
+                        f"Controller must return an integer in [0, {batch.max_k}], "
+                        f"got {num_spec_tokens_to_schedule!r}."
+                    )
+            elif self.dynamic_sd_lookup is not None:
+                num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                    len(num_scheduled_tokens)
+                ]
 
         scheduled_encoder_input_stats = None
         if (
