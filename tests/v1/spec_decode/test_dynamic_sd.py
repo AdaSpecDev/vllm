@@ -192,20 +192,22 @@ def test_scheduler_falls_back_to_static_k_when_dsd_not_configured():
 
 
 def test_scheduler_passes_controller_k_after_each_batch():
-    class AlternatingController:
+    choices = (0, 1, 2, 3, 0, 3)
+
+    class ChangingController:
         def __init__(self):
-            self.next_k = 0
+            self.step = 0
 
         def forward(self, batch: BatchMetadata) -> int:
             assert batch.batch_size == 1
-            assert batch.context_lengths == (10 + self.next_k,)
+            assert batch.context_lengths == (10 + self.step,)
             assert batch.max_k == 3
-            k = self.next_k
-            self.next_k = 1 - k
+            k = choices[self.step]
+            self.step += 1
             return k
 
     class ControllerScheduler(Scheduler):
-        draft_length_controller_cls = AlternatingController
+        draft_length_controller_cls = ChangingController
 
     scheduler = create_scheduler(
         num_speculative_tokens=3,
@@ -216,19 +218,18 @@ def test_scheduler_passes_controller_k_after_each_batch():
 
     (request,) = create_requests(num_requests=1, num_tokens=10)
     scheduler.add_request(request)
-    first = scheduler.schedule()
-    assert first.num_spec_tokens_to_schedule == 0
-    scheduler.update_from_output(
-        first,
-        ModelRunnerOutput(
-            req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
-            sampled_token_ids=[[1000]],
-        ),
-    )
-
-    assert scheduler.schedule().num_spec_tokens_to_schedule == 1
-    assert scheduler.num_spec_tokens == 3
+    for k in choices:
+        output = scheduler.schedule()
+        assert output.num_spec_tokens_to_schedule == k
+        assert scheduler.num_spec_tokens == 3
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[request.request_id],
+                req_id_to_index={request.request_id: 0},
+                sampled_token_ids=[[1000]],
+            ),
+        )
 
 
 def test_dynamic_sd_is_disabled_with_data_parallel(caplog_vllm):
