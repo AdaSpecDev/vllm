@@ -1507,14 +1507,21 @@ class Scheduler(SchedulerInterface):
             if self.draft_length_controller is not None:
                 assert self.draft_acceptance_history is not None
                 drafted, accepted = self.draft_acceptance_history.snapshot()
+                context_lengths = []
+                prefill_tokens = 0
+                for req_id, scheduled_tokens in num_scheduled_tokens.items():
+                    request = self.requests[req_id]
+                    context_lengths.append(request.num_tokens)
+                    remaining_prompt = (
+                        request.num_prompt_tokens - request.num_computed_tokens
+                    )
+                    prefill_tokens += min(scheduled_tokens, max(0, remaining_prompt))
                 batch = BatchMetadata(
-                    context_lengths=tuple(
-                        self.requests[req_id].num_tokens
-                        for req_id in num_scheduled_tokens
-                    ),
+                    context_lengths=tuple(context_lengths),
                     max_k=self.num_spec_tokens,
                     drafted_by_position=drafted,
                     accepted_by_position=accepted,
+                    scheduled_prefill_tokens=prefill_tokens,
                 )
                 num_spec_tokens_to_schedule = self.draft_length_controller.forward(batch)
                 if (

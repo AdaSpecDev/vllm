@@ -14,6 +14,7 @@ class BatchMetadata:
     max_k: int
     drafted_by_position: tuple[int, ...] = ()
     accepted_by_position: tuple[int, ...] = ()
+    scheduled_prefill_tokens: int = 0
 
     @property
     def batch_size(self) -> int:

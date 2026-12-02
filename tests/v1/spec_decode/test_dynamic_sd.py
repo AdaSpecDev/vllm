@@ -202,6 +202,7 @@ def test_scheduler_passes_controller_k_after_each_batch():
             assert batch.batch_size == 1
             assert batch.context_lengths == (10 + self.step,)
             assert batch.max_k == 3
+            assert batch.scheduled_prefill_tokens == (10 if self.step == 0 else 0)
             k = choices[self.step]
             self.step += 1
             return k
