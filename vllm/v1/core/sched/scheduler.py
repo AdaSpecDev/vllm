@@ -72,11 +72,12 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.controller import (
+from vllm.v1.spec_decode.dynamic.controller import Controller
+from vllm.v1.spec_decode.dynamic.state_machine import (
     AcceptanceHistory,
-    Controller,
+    ArrivalHistory,
+    ControllerSignals,
 )
-from vllm.v1.spec_decode.dynamic.state_machine import ArrivalHistory, ControllerSignals
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager

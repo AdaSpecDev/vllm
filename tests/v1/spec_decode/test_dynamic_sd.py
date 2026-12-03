@@ -335,7 +335,7 @@ def test_arrival_qps_expires_during_idle():
 
 
 def test_empty_verifications_preserve_acceptance():
-    from vllm.v1.spec_decode.dynamic.controller import AcceptanceHistory
+    from vllm.v1.spec_decode.dynamic.state_machine import AcceptanceHistory
 
     history = AcceptanceHistory(3)
     history.record_step([(3, 2)])
