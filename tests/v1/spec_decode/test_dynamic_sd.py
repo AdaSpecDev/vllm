@@ -367,6 +367,84 @@ def test_state_machine_requires_persistence_and_dwell():
     assert policy.forward(signals(3)) == 2
 
 
+def test_calibrated_controller_follows_mixed_trace():
+    """Select the best measured K after evidence, persistence, and dwell gates."""
+    from vllm.v1.spec_decode.dynamic.state_machine import (
+        CalibrationRegime,
+        StateMachineController,
+    )
+
+    # QPS boundaries are test fixtures; the results file supplies only rates.
+    policy = StateMachineController(
+        calibration=(
+            CalibrationRegime(((1, 900), (2, 1020), (3, 1140)), max_qps=10),
+            CalibrationRegime(((1, 1040), (2, 1130), (3, 1070)), 10, 20),
+            CalibrationRegime(((1, 1150), (2, 1080), (3, 980)), min_qps=20),
+        )
+    )
+    assert policy.forward(ControllerSignals(0, 5, 3)) == 1
+    for now, qps, expected in (
+        (1.10, 5, 1),
+        (1.22, 5, 1),
+        (1.34, 5, 3),
+        (60, 5, 3),
+        (60.90, 15, 3),
+        (61, 15, 3),
+        (61.12, 15, 2),
+        (120, 15, 2),
+        (121, 25, 2),
+        (121.14, 25, 2),
+        (121.28, 25, 1),
+    ):
+        assert policy.forward(ControllerSignals(now, qps, 3, (32,), (16,))) == expected
+
+
+@pytest.mark.parametrize("rate, expected", [(100.4, 1), (100.5, 3)])
+def test_calibrated_controller_requires_minimum_gain(rate, expected):
+    from vllm.v1.spec_decode.dynamic.state_machine import (
+        CalibrationRegime,
+        StateMachineController,
+    )
+
+    policy = StateMachineController(
+        calibration=(CalibrationRegime(((1, 100), (3, rate))),),
+        consecutive=1,
+        dwell_seconds=0,
+    )
+    assert policy.forward(ControllerSignals(0, 5, 3, (32,), (0,))) == expected
+
+
+def test_calibrated_controller_resets_on_missing_evidence_or_regime():
+    from vllm.v1.spec_decode.dynamic.state_machine import (
+        CalibrationRegime,
+        StateMachineController,
+    )
+
+    policy = StateMachineController(
+        calibration=(
+            CalibrationRegime(
+                ((1, 100), (3, 120)),
+                max_qps=10,
+                max_arrival_cv=1,
+            ),
+        ),
+        consecutive=2,
+        dwell_seconds=1,
+    )
+    for now, drafts, cv, expected in (
+        (0, 32, 0.5, 1),
+        (0.5, 32, 0.5, 1),
+        (1, 31, 0.5, 1),
+        (2, 32, 0.5, 1),
+        (3, 32, None, 1),
+        (4, 32, 1.5, 1),
+        (5, 32, 0.5, 1),
+        (6, 32, 0.5, 3),
+    ):
+        signals = ControllerSignals(now, 5, 3, (drafts,), (0,), arrival_cv=cv)
+        assert policy.forward(signals) == expected
+
+
 def test_zero_state_periodically_probes_without_acceptance():
     from vllm.v1.spec_decode.dynamic.state_machine import (
         StateMachineController,
@@ -392,8 +470,10 @@ def test_arrival_variation_distinguishes_steady_and_bursty():
     for i in range(64):
         steady.record(i / 64)
         bursty.record((i // 16) / 4)
-    assert steady.interarrival_cv(0.99) < 0.01
-    assert bursty.interarrival_cv(0.99) > 1.5
+    steady_cv = steady.interarrival_cv(0.99)
+    bursty_cv = bursty.interarrival_cv(0.99)
+    assert steady_cv is not None and steady_cv < 0.01
+    assert bursty_cv is not None and bursty_cv > 1.5
     assert bursty.interarrival_cv(2) is None
 
 

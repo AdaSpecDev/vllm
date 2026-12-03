@@ -91,22 +91,62 @@ class Transition:
         )
 
 
-class StateMachineController:
-    """First matching edge wins; thresholds must be calibrated externally.
+@dataclass(frozen=True)
+class CalibrationRegime:
+    """Measured throughput by K within externally calibrated traffic bounds."""
 
+    throughput_by_k: tuple[tuple[int, float], ...]
+    min_qps: float = 0.0
+    max_qps: float = float("inf")
+    min_arrival_cv: float = 0.0
+    max_arrival_cv: float = float("inf")
+
+    def __post_init__(self):
+        if not 0 <= self.min_qps < self.max_qps:
+            raise ValueError("Invalid QPS interval")
+        if not 0 <= self.min_arrival_cv < self.max_arrival_cv:
+            raise ValueError("Invalid arrival CV interval")
+        states = [k for k, _ in self.throughput_by_k]
+        if not states or len(set(states)) != len(states):
+            raise ValueError("Calibration requires unique states")
+        if any(type(k) is not int or k < 1 for k in states):
+            raise ValueError("Calibration states must be positive integer lengths")
+        if any(not isfinite(rate) or rate <= 0 for _, rate in self.throughput_by_k):
+            raise ValueError("Calibration throughput must be positive and finite")
+
+    def matches(self, signals: ControllerSignals) -> bool:
+        cv = signals.arrival_cv
+        cv_unbounded = self.min_arrival_cv == 0 and self.max_arrival_cv == float("inf")
+        return self.min_qps <= signals.qps < self.max_qps and (
+            cv_unbounded
+            or (cv is not None and self.min_arrival_cv <= cv < self.max_arrival_cv)
+        )
+
+
+class StateMachineController:
+    """Choose the best calibrated K, or use explicit edges when supplied.
+
+    Traffic bounds and throughput measurements must be calibrated externally.
+    Acceptance gates calibration evidence; it does not predict throughput.
     Subclass with a zero-argument constructor to use the scheduler hook.
     Startup and periodic exits from k=0 use k=1 to obtain fresh evidence.
     """
 
     def __init__(
         self,
-        transitions: tuple[Transition, ...],
+        transitions: tuple[Transition, ...] = (),
         *,
+        calibration: tuple[CalibrationRegime, ...] = (),
+        minimum_predicted_gain: float = 0.005,
         min_drafts: int = 32,
         consecutive: int = 3,
         dwell_seconds: float = 1.0,
         probe_seconds: float = 5.0,
     ):
+        if bool(transitions) == bool(calibration):
+            raise ValueError("Supply either transitions or calibration")
+        if not isfinite(minimum_predicted_gain) or minimum_predicted_gain < 0:
+            raise ValueError("minimum_predicted_gain must be nonnegative and finite")
         if any(type(n) is not int or n < 1 for n in (min_drafts, consecutive)):
             raise ValueError("Sample and persistence counts must be positive integers")
         if not isfinite(dwell_seconds) or dwell_seconds < 0:
@@ -114,6 +154,8 @@ class StateMachineController:
         if not isfinite(probe_seconds) or probe_seconds <= 0:
             raise ValueError("probe_seconds must be positive and finite")
         self.transitions = transitions
+        self.calibration = calibration
+        self.minimum_predicted_gain = minimum_predicted_gain
         self.min_drafts = min_drafts
         self.consecutive = consecutive
         self.dwell_seconds = dwell_seconds
@@ -124,8 +166,14 @@ class StateMachineController:
         self.matches = 0
 
     def forward(self, signals: ControllerSignals) -> int:
-        if signals.max_k < 1 or any(
-            max(t.source, t.target) > signals.max_k for t in self.transitions
+        if (
+            signals.max_k < 1
+            or any(max(t.source, t.target) > signals.max_k for t in self.transitions)
+            or any(
+                k > signals.max_k
+                for regime in self.calibration
+                for k, _ in regime.throughput_by_k
+            )
         ):
             raise ValueError("Controller states exceed configured max_k")
         if self.entered_at is None:
@@ -136,13 +184,17 @@ class StateMachineController:
             return self.k
         candidate = None
         if sum(signals.drafted_by_position) >= self.min_drafts:
-            candidate = next(
-                (
-                    t.target
-                    for t in self.transitions
-                    if t.source == self.k and t.matches(signals)
-                ),
-                None,
+            candidate = (
+                self._calibrated_candidate(signals)
+                if self.calibration
+                else next(
+                    (
+                        t.target
+                        for t in self.transitions
+                        if t.source == self.k and t.matches(signals)
+                    ),
+                    None,
+                )
             )
         if candidate is None or candidate == self.k:
             self.pending, self.matches = None, 0
@@ -152,6 +204,22 @@ class StateMachineController:
             if self.matches >= self.consecutive and age >= self.dwell_seconds:
                 self._enter(candidate, signals.now)
         return self.k
+
+    def _calibrated_candidate(self, signals: ControllerSignals) -> int | None:
+        if signals.acceptance is None:
+            return None
+        regimes = [r for r in self.calibration if r.matches(signals)]
+        if len(regimes) != 1:
+            return None
+        rates = dict(regimes[0].throughput_by_k)
+        if self.k not in rates:
+            return None
+        candidate = max(rates, key=lambda k: rates[k])
+        if rates[candidate] <= rates[self.k]:
+            return None
+        if rates[candidate] < rates[self.k] * (1 + self.minimum_predicted_gain):
+            return None
+        return candidate
 
     def _enter(self, k: int, now: float) -> None:
         self.k, self.entered_at = k, now
