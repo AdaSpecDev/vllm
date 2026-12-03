@@ -9,7 +9,7 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
-from vllm.v1.spec_decode.dynamic.controller import BatchMetadata
+from vllm.v1.spec_decode.dynamic.state_machine import ControllerSignals
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -198,11 +198,9 @@ def test_scheduler_passes_controller_k_after_each_batch():
         def __init__(self):
             self.step = 0
 
-        def forward(self, batch: BatchMetadata) -> int:
-            assert batch.batch_size == 1
-            assert batch.context_lengths == (10 + self.step,)
+        def forward(self, batch: ControllerSignals) -> int:
             assert batch.max_k == 3
-            assert batch.scheduled_prefill_tokens == (10 if self.step == 0 else 0)
+            assert batch.qps >= 0
             k = choices[self.step]
             self.step += 1
             return k
@@ -234,10 +232,10 @@ def test_scheduler_passes_controller_k_after_each_batch():
 
 
 def test_controller_observes_only_completed_draft_verification():
-    observations: list[BatchMetadata] = []
+    observations: list[ControllerSignals] = []
 
     class InspectingController:
-        def forward(self, batch: BatchMetadata) -> int:
+        def forward(self, batch: ControllerSignals) -> int:
             observations.append(batch)
             return 3
 
@@ -323,3 +321,131 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert len(scheduler.dynamic_sd_lookup) == 17
     assert len(output.num_scheduled_tokens) == 16
     assert output.num_spec_tokens_to_schedule == 3
+
+
+def test_arrival_qps_expires_during_idle():
+    from vllm.v1.spec_decode.dynamic.state_machine import ArrivalHistory
+
+    history = ArrivalHistory(window_seconds=2)
+    history.record(0)
+    history.record(1)
+    assert history.qps(1) == 1
+    assert history.qps(2) == 0.5
+    assert history.qps(3) == 0
+
+
+def test_empty_verifications_preserve_acceptance():
+    from vllm.v1.spec_decode.dynamic.controller import AcceptanceHistory
+
+    history = AcceptanceHistory(3)
+    history.record_step([(3, 2)])
+    for _ in range(32):
+        history.record_step([])
+    assert history.snapshot() == ((1, 1, 1), (1, 1, 0))
+
+
+def test_state_machine_requires_persistence_and_dwell():
+    from vllm.v1.spec_decode.dynamic.state_machine import (
+        StateMachineController,
+        Transition,
+    )
+
+    policy = StateMachineController(
+        (Transition(1, 2, max_qps=10, min_acceptance=0.8),),
+        min_drafts=10,
+        consecutive=2,
+        dwell_seconds=1,
+    )
+
+    def signals(now, qps=5):
+        return ControllerSignals(now, qps, 2, (10,), (9,))
+
+    assert policy.forward(signals(0)) == 1
+    assert policy.forward(signals(0.5)) == 1
+    assert policy.forward(signals(1, qps=20)) == 1
+    assert policy.forward(signals(2)) == 1
+    assert policy.forward(signals(3)) == 2
+
+
+def test_zero_state_periodically_probes_without_acceptance():
+    from vllm.v1.spec_decode.dynamic.state_machine import (
+        StateMachineController,
+        Transition,
+    )
+
+    policy = StateMachineController(
+        (Transition(1, 0, max_acceptance=0.2),),
+        min_drafts=10,
+        consecutive=1,
+        dwell_seconds=0,
+        probe_seconds=5,
+    )
+    assert policy.forward(ControllerSignals(0, 5, 2, (10,), (0,))) == 0
+    assert policy.forward(ControllerSignals(4, 5, 2)) == 0
+    assert policy.forward(ControllerSignals(5, 5, 2)) == 1
+
+
+def test_arrival_variation_distinguishes_steady_and_bursty():
+    from vllm.v1.spec_decode.dynamic.state_machine import ArrivalHistory
+
+    steady, bursty = ArrivalHistory(), ArrivalHistory()
+    for i in range(64):
+        steady.record(i / 64)
+        bursty.record((i // 16) / 4)
+    assert steady.interarrival_cv(0.99) < 0.01
+    assert bursty.interarrival_cv(0.99) > 1.5
+    assert bursty.interarrival_cv(2) is None
+
+
+def test_ingress_timing_preserves_traffic_under_delayed_admission():
+    """Decode-step admission must not turn steady ingress into bursts."""
+    from math import ceil
+
+    from vllm.v1.spec_decode.dynamic.state_machine import ArrivalHistory
+
+    for rate in (64, 128, 192):
+        for burst in (1, 16):
+            history = ArrivalHistory()
+            for i in range(rate * 2):
+                ingress = (i // burst * burst) / rate
+                admission = ceil(ingress / 0.05) * 0.05
+                history.record(admission, arrived_at=ingress)
+            assert history.qps(2) == rate - burst
+            cv = history.interarrival_cv(2)
+            assert cv is not None
+            if burst == 1:
+                assert cv < 0.01
+            else:
+                assert cv > 1.5
+
+
+def test_delayed_ingress_expires_and_reordered_ingress_stays_sorted():
+    from vllm.v1.spec_decode.dynamic.state_machine import ArrivalHistory
+
+    history = ArrivalHistory()
+    history.record(2, arrived_at=1.8)
+    history.record(2, arrived_at=1.2)
+    history.record(2, arrived_at=0.5)
+    assert history.qps(2) == 2
+    assert history.qps(2.3) == 1
+    assert history.qps(3) == 0
+
+
+def test_scheduler_records_ingress_before_delayed_admission(monkeypatch):
+    class Policy:
+        def forward(self, signals):
+            return 1
+
+    class IngressScheduler(Scheduler):
+        draft_length_controller_cls = Policy
+
+    scheduler = create_scheduler(
+        num_speculative_tokens=3, scheduler_cls=IngressScheduler
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=10)
+    request.arrival_time = 1000.25
+    monkeypatch.setattr("vllm.v1.core.sched.scheduler.time.time", lambda: 1001.0)
+    monkeypatch.setattr("vllm.v1.core.sched.scheduler.time.monotonic", lambda: 11.0)
+    scheduler.add_request(request)
+    assert list(scheduler.draft_arrival_history.arrivals) == [10.25]
+    assert scheduler.draft_arrival_history.qps(11.25) == 0

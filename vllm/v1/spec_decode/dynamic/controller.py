@@ -2,29 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import deque
-from dataclasses import dataclass
 from typing import Protocol
 
-
-@dataclass(frozen=True)
-class BatchMetadata:
-    """Known context lengths for the scheduled requests and the draft limit."""
-
-    context_lengths: tuple[int, ...]
-    max_k: int
-    drafted_by_position: tuple[int, ...] = ()
-    accepted_by_position: tuple[int, ...] = ()
-    scheduled_prefill_tokens: int = 0
-
-    @property
-    def batch_size(self) -> int:
-        return len(self.context_lengths)
+from vllm.v1.spec_decode.dynamic.state_machine import ControllerSignals
 
 
 class Controller(Protocol):
     """CPU-side policy for choosing a single draft length for a batch."""
 
-    def forward(self, batch: BatchMetadata) -> int:
+    def forward(self, batch: ControllerSignals) -> int:
         """Return an integer between zero and batch.max_k, inclusive."""
         ...
 
@@ -43,6 +29,8 @@ class AcceptanceHistory:
         self.accepted = [0] * self.max_k
 
     def record_step(self, outcomes: list[tuple[int, int]]) -> None:
+        if not outcomes:
+            return
         drafted = [0] * self.max_k
         accepted = [0] * self.max_k
         for proposed_count, accepted_count in outcomes:

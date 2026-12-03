@@ -74,9 +74,9 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.controller import (
     AcceptanceHistory,
-    BatchMetadata,
     Controller,
 )
+from vllm.v1.spec_decode.dynamic.state_machine import ArrivalHistory, ControllerSignals
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -296,11 +296,17 @@ class Scheduler(SchedulerInterface):
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.draft_length_controller: Controller | None = None
         self.draft_acceptance_history: AcceptanceHistory | None = None
+        self.draft_arrival_history = ArrivalHistory()
+        self.previous_draft_k = self.num_spec_tokens
         if self.draft_length_controller_cls is not None:
             if self.num_spec_tokens <= 0:
-                raise ValueError("A draft length controller needs speculative decoding.")
+                raise ValueError(
+                    "A draft length controller needs speculative decoding."
+                )
             if self.parallel_config.data_parallel_size > 1:
-                raise ValueError("Draft length controllers require data_parallel_size=1.")
+                raise ValueError(
+                    "Draft length controllers require data_parallel_size=1."
+                )
             self.draft_length_controller = self.draft_length_controller_cls()
             self.draft_acceptance_history = AcceptanceHistory(self.num_spec_tokens)
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
@@ -1507,23 +1513,18 @@ class Scheduler(SchedulerInterface):
             if self.draft_length_controller is not None:
                 assert self.draft_acceptance_history is not None
                 drafted, accepted = self.draft_acceptance_history.snapshot()
-                context_lengths = []
-                prefill_tokens = 0
-                for req_id, scheduled_tokens in num_scheduled_tokens.items():
-                    request = self.requests[req_id]
-                    context_lengths.append(request.num_tokens)
-                    remaining_prompt = (
-                        request.num_prompt_tokens - request.num_computed_tokens
-                    )
-                    prefill_tokens += min(scheduled_tokens, max(0, remaining_prompt))
-                batch = BatchMetadata(
-                    context_lengths=tuple(context_lengths),
+                now = time.monotonic()
+                batch = ControllerSignals(
+                    now=now,
+                    qps=self.draft_arrival_history.qps(now),
+                    arrival_cv=self.draft_arrival_history.interarrival_cv(now),
                     max_k=self.num_spec_tokens,
                     drafted_by_position=drafted,
                     accepted_by_position=accepted,
-                    scheduled_prefill_tokens=prefill_tokens,
                 )
-                num_spec_tokens_to_schedule = self.draft_length_controller.forward(batch)
+                num_spec_tokens_to_schedule = self.draft_length_controller.forward(
+                    batch
+                )
                 if (
                     type(num_spec_tokens_to_schedule) is not int
                     or not 0 <= num_spec_tokens_to_schedule <= batch.max_k
@@ -1532,6 +1533,9 @@ class Scheduler(SchedulerInterface):
                         f"Controller must return an integer in [0, {batch.max_k}], "
                         f"got {num_spec_tokens_to_schedule!r}."
                     )
+                if self.previous_draft_k == 0 and num_spec_tokens_to_schedule > 0:
+                    self.draft_acceptance_history.clear()
+                self.previous_draft_k = num_spec_tokens_to_schedule
             elif self.dynamic_sd_lookup is not None:
                 num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                     len(num_scheduled_tokens)
@@ -2688,6 +2692,10 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if self.draft_length_controller is not None:
+                now = time.monotonic()
+                arrival_age = max(0.0, time.time() - request.arrival_time)
+                self.draft_arrival_history.record(now, arrived_at=now - arrival_age)
             if request.resumable:
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)

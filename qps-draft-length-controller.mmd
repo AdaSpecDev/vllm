@@ -1,0 +1,35 @@
+%% Overall architecture
+flowchart LR
+    A["Request arrivals<br/>ingress timestamps"] --> Q["One-second arrival history<br/>QPS + interarrival CV"]
+    B["Completed verification<br/>drafted + accepted counts"] --> H["Recent acceptance window<br/>16 completed steps"]
+    Q --> C["QPS state machine<br/>Qwen3-8B + EAGLE-3"]
+    H --> C
+    C -->|"current state's k"| S["Scheduler<br/>one k per batch"]
+    S --> D["Draft + verify"]
+    D --> B
+
+%% State machine
+%% The controller selects the nearest measured QPS row. Candidate k is the
+%% highest-throughput entry in that row, with a 0.5% switch margin.
+%% All transitions require >=32 recent verified drafts, 3 consecutive matching
+%% decisions, and >=1 second in the current state. Otherwise hold current k.
+%% Acceptance gates evidence; no acceptance cutoff is calibrated by the sweep.
+stateDiagram-v2
+    direction LR
+
+    state "k = 1" as K1
+    state "k = 2" as K2
+    state "k = 3" as K3
+    [*] --> K1
+
+    K1 --> K3: steady q > 92<br/>(nearest measured row favors k=3)
+    K3 --> K1: steady q <= 92<br/>(nearest measured row favors k=1)
+
+    K1 --> K2: bursty q < 96<br/>CV >= 1.5 to enter bursty
+    K2 --> K1: steady q <= 92<br/>CV <= 0.75 to enter steady
+
+    K2 --> K3: bursty 96 <= q < 160<br/>or steady q > 92
+    K3 --> K2: bursty q < 96 or q >= 160<br/>or steady 100 <= q < 108
+
+    K1 --> K2: steady 100 <= q < 108<br/>nearest row favors k=2
+    K2 --> K1: steady q < 100<br/>nearest row favors k=1
